@@ -192,12 +192,314 @@ NS_INLINE NSString *MPPreprocessMarkdown(NSString *text)
     return mut;
 }
 
+/**
+ * Convert standard MathJax delimiters to the legacy form expected by
+ * MacDown's Hoedown fork.
+ *
+ * Hoedown treats a single backslash before punctuation as a Markdown escape,
+ * so \( ... \) and \[ ... \] lose their delimiters before MathJax sees the
+ * generated HTML. Its math extension historically works around this by
+ * accepting doubled delimiters (\\( ... \\) and \\[ ... \\]) and emitting the
+ * standard single-backslash form. Normalize matched standard delimiters here
+ * so documents can use normal MathJax syntax while legacy MacDown documents
+ * continue to render unchanged.
+ *
+ * Fenced code blocks and same-line backtick code spans are copied verbatim.
+ * Unmatched delimiters are also left untouched, preserving normal Markdown
+ * escape behavior.
+ */
+NS_INLINE NSString *MPEscapeHTMLText(NSString *value);
+
+NS_INLINE NSString *MPNormalizeMathDelimiters(
+    NSString *text,
+    NSMutableDictionary<NSString *, NSString *> *protectedDisplayMath)
+{
+    if (!text.length)
+        return text;
+
+    NSMutableString *result = [NSMutableString stringWithCapacity:text.length];
+    BOOL inFence = NO;
+    unichar fenceCharacter = 0;
+    NSUInteger fenceLength = 0;
+
+    unichar pendingClosingDelimiter = 0;
+    NSUInteger pendingOpeningIndex = NSNotFound;
+    BOOL pendingDisplayMath = NO;
+    NSUInteger pendingSlashCount = 0;
+
+    NSUInteger lineStart = 0;
+    while (lineStart < text.length)
+    {
+        NSRange newlineRange = [text rangeOfString:@"\n"
+                                           options:0
+                                             range:NSMakeRange(
+                                                 lineStart,
+                                                 text.length - lineStart)];
+        NSUInteger lineEnd = (newlineRange.location == NSNotFound)
+            ? text.length : newlineRange.location;
+        NSString *line = [text substringWithRange:
+            NSMakeRange(lineStart, lineEnd - lineStart)];
+
+        // A fenced block marker may be indented by at most three spaces.
+        NSUInteger markerStart = 0;
+        while (markerStart < line.length && markerStart < 3
+               && [line characterAtIndex:markerStart] == ' ')
+        {
+            markerStart++;
+        }
+
+        unichar markerCharacter = 0;
+        NSUInteger markerLength = 0;
+        if (markerStart < line.length)
+        {
+            unichar candidate = [line characterAtIndex:markerStart];
+            if (candidate == '`' || candidate == '~')
+            {
+                markerCharacter = candidate;
+                NSUInteger markerEnd = markerStart;
+                while (markerEnd < line.length
+                       && [line characterAtIndex:markerEnd] == candidate)
+                {
+                    markerEnd++;
+                }
+                markerLength = markerEnd - markerStart;
+            }
+        }
+
+        BOOL isFenceLine = NO;
+        BOOL closesFence = NO;
+        if (inFence)
+        {
+            if (markerCharacter == fenceCharacter
+                && markerLength >= fenceLength)
+            {
+                NSUInteger remainderStart = markerStart + markerLength;
+                NSString *remainder = [line substringFromIndex:remainderStart];
+                closesFence =
+                    [remainder stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceCharacterSet]].length == 0;
+            }
+            isFenceLine = YES;
+        }
+        else if (markerLength >= 3)
+        {
+            isFenceLine = YES;
+            inFence = YES;
+            fenceCharacter = markerCharacter;
+            fenceLength = markerLength;
+        }
+
+        if (isFenceLine || inFence)
+        {
+            // A math span must not cross into a code fence.
+            pendingClosingDelimiter = 0;
+            pendingOpeningIndex = NSNotFound;
+            pendingDisplayMath = NO;
+            pendingSlashCount = 0;
+
+            [result appendString:line];
+            if (newlineRange.location != NSNotFound)
+                [result appendString:@"\n"];
+
+            if (closesFence)
+            {
+                inFence = NO;
+                fenceCharacter = 0;
+                fenceLength = 0;
+            }
+            lineStart = (newlineRange.location == NSNotFound)
+                ? text.length : NSMaxRange(newlineRange);
+            continue;
+        }
+
+        if ([line stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]].length == 0)
+        {
+            // Hoedown splits paragraphs at blank lines, so a delimiter pair
+            // spanning one cannot become a single MathJax text node.
+            pendingClosingDelimiter = 0;
+            pendingOpeningIndex = NSNotFound;
+            pendingDisplayMath = NO;
+            pendingSlashCount = 0;
+        }
+
+        NSUInteger i = 0;
+        while (i < line.length)
+        {
+            unichar character = [line characterAtIndex:i];
+
+            // Preserve same-line Markdown code spans, including arbitrary
+            // backtick delimiter lengths.
+            if (character == '`')
+            {
+                NSUInteger openingEnd = i;
+                while (openingEnd < line.length
+                       && [line characterAtIndex:openingEnd] == '`')
+                {
+                    openingEnd++;
+                }
+                NSUInteger openingLength = openingEnd - i;
+                NSUInteger searchIndex = openingEnd;
+                NSUInteger closingEnd = NSNotFound;
+                while (searchIndex < line.length)
+                {
+                    if ([line characterAtIndex:searchIndex] != '`')
+                    {
+                        searchIndex++;
+                        continue;
+                    }
+                    NSUInteger runEnd = searchIndex;
+                    while (runEnd < line.length
+                           && [line characterAtIndex:runEnd] == '`')
+                    {
+                        runEnd++;
+                    }
+                    if (runEnd - searchIndex == openingLength)
+                    {
+                        closingEnd = runEnd;
+                        break;
+                    }
+                    searchIndex = runEnd;
+                }
+
+                if (closingEnd != NSNotFound)
+                {
+                    pendingClosingDelimiter = 0;
+                    pendingOpeningIndex = NSNotFound;
+                    pendingDisplayMath = NO;
+                    pendingSlashCount = 0;
+                    [result appendString:[line substringWithRange:
+                        NSMakeRange(i, closingEnd - i)]];
+                    i = closingEnd;
+                    continue;
+                }
+            }
+
+            if (character == '\\')
+            {
+                NSUInteger slashEnd = i;
+                while (slashEnd < line.length
+                       && [line characterAtIndex:slashEnd] == '\\')
+                {
+                    slashEnd++;
+                }
+                NSUInteger slashCount = slashEnd - i;
+
+                if (slashEnd < line.length)
+                {
+                    unichar delimiter = [line characterAtIndex:slashEnd];
+                    if (!pendingClosingDelimiter
+                        && ((slashCount == 1
+                             && (delimiter == '(' || delimiter == '['))
+                            || (slashCount == 2 && delimiter == '[')))
+                    {
+                        pendingClosingDelimiter =
+                            (delimiter == '(') ? ')' : ']';
+                        pendingOpeningIndex = result.length;
+                        pendingDisplayMath = (delimiter == '[');
+                        pendingSlashCount = slashCount;
+                        [result appendString:[line substringWithRange:
+                            NSMakeRange(i, slashCount + 1)]];
+                        i += slashCount + 1;
+                        continue;
+                    }
+
+                    if (pendingClosingDelimiter == delimiter
+                        && pendingSlashCount == slashCount)
+                    {
+                        [result appendString:[line substringWithRange:
+                            NSMakeRange(i, slashCount + 1)]];
+
+                        if (pendingDisplayMath)
+                        {
+                            NSRange mathRange = NSMakeRange(
+                                pendingOpeningIndex,
+                                result.length - pendingOpeningIndex);
+                            NSMutableString *math = [[result
+                                substringWithRange:mathRange] mutableCopy];
+
+                            // Legacy source uses doubled delimiters. Restore
+                            // the standard single-backslash form for MathJax.
+                            if (pendingSlashCount == 2)
+                            {
+                                [math deleteCharactersInRange:NSMakeRange(0, 1)];
+                                [math deleteCharactersInRange:
+                                    NSMakeRange(math.length - 3, 1)];
+                            }
+
+                            NSUInteger placeholderIndex =
+                                protectedDisplayMath.count;
+                            NSString *placeholder = nil;
+                            do
+                            {
+                                placeholder = [NSString stringWithFormat:
+                                    @"MPMATHDISPLAYPLACEHOLDER%luTOKEN",
+                                    (unsigned long)placeholderIndex++];
+                            }
+                            while ([text containsString:placeholder]
+                                   || protectedDisplayMath[placeholder]);
+
+                            protectedDisplayMath[placeholder] =
+                                MPEscapeHTMLText(math);
+                            [result replaceCharactersInRange:mathRange
+                                                 withString:placeholder];
+                        }
+                        else
+                        {
+                            // Turn matched inline delimiters from one source
+                            // backslash into the doubled form Hoedown expects.
+                            [result insertString:@"\\"
+                                        atIndex:pendingOpeningIndex];
+                            [result insertString:@"\\"
+                                        atIndex:result.length - 2];
+                        }
+
+                        pendingClosingDelimiter = 0;
+                        pendingOpeningIndex = NSNotFound;
+                        pendingDisplayMath = NO;
+                        pendingSlashCount = 0;
+                        i += slashCount + 1;
+                        continue;
+                    }
+                }
+
+                [result appendString:[line substringWithRange:
+                    NSMakeRange(i, slashCount)]];
+                i = slashEnd;
+                continue;
+            }
+
+            [result appendString:[line substringWithRange:NSMakeRange(i, 1)]];
+            i++;
+        }
+
+        // Parenthesized inline math should remain on one Markdown line.
+        if (pendingClosingDelimiter && !pendingDisplayMath)
+        {
+            pendingClosingDelimiter = 0;
+            pendingOpeningIndex = NSNotFound;
+            pendingSlashCount = 0;
+        }
+
+        if (newlineRange.location != NSNotFound)
+            [result appendString:@"\n"];
+        lineStart = (newlineRange.location == NSNotFound)
+            ? text.length : NSMaxRange(newlineRange);
+    }
+
+    return result;
+}
+
 NS_INLINE NSString *MPHTMLFromMarkdown(
     NSString *text, int flags, BOOL smartypants, NSString *frontMatter,
     hoedown_renderer *htmlRenderer, hoedown_renderer *tocRenderer)
 {
     // Preprocess markdown for Hoedown compatibility (Issues #254, #36, #37)
     text = MPPreprocessMarkdown(text);
+    NSMutableDictionary<NSString *, NSString *> *protectedDisplayMath =
+        [NSMutableDictionary dictionary];
+    if (flags & HOEDOWN_EXT_MATH)
+        text = MPNormalizeMathDelimiters(text, protectedDisplayMath);
 
     NSData *inputData = [text dataUsingEncoding:NSUTF8StringEncoding];
     hoedown_document *document = hoedown_document_new(
@@ -239,6 +541,11 @@ NS_INLINE NSString *MPHTMLFromMarkdown(
                                                withTemplate:toc];
         hoedown_document_free(document);
         hoedown_buffer_free(ob);
+    }
+    for (NSString *placeholder in protectedDisplayMath)
+    {
+        result = [result stringByReplacingOccurrencesOfString:placeholder
+            withString:protectedDisplayMath[placeholder]];
     }
     if (frontMatter)
         result = [NSString stringWithFormat:@"%@\n%@", frontMatter, result];

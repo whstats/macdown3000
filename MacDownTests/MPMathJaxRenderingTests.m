@@ -158,18 +158,165 @@
  */
 - (void)testInlineMathPreserved
 {
-    int extFlags = 0;
+    int extFlags = HOEDOWN_EXT_MATH;
     int rendFlags = 0;
 
-    NSString *markdown = @"The equation \\( x^2 + y^2 = z^2 \\) is famous.";
+    NSString *markdown = @"The equation \\(\\mathcal E_n\\) is important.";
     NSString *html = [self renderMarkdown:markdown
                            withExtensions:extFlags
                             rendererFlags:rendFlags];
 
-    // MacDown strips the backslashes from MathJax delimiters \( and \)
-    // leaving just the parentheses ( and )
-    XCTAssertTrue([html containsString:@"( x^2 + y^2 = z^2 )"],
-                  @"Math expression with parentheses should be preserved in output");
+    XCTAssertTrue([html containsString:@"\\(\\mathcal E_n\\)"],
+                  @"Standard inline MathJax delimiters should reach the HTML output");
+}
+
+/**
+ * Test that standard display math syntax \[ ... \] is preserved, including
+ * delimiters placed on separate lines.
+ */
+- (void)testBracketDisplayMathPreserved
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown = @"Before\n\n\\[\n\\mathcal E_n\n\\]\n\nAfter";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:@"\\[\n\\mathcal E_n\n\\]"],
+                  @"Standard display MathJax delimiters should reach the HTML output");
+}
+
+/**
+ * A line containing only '=' normally starts a Setext heading in Markdown.
+ * Inside display math it must instead reach MathJax unchanged.
+ */
+- (void)testDisplayMathProtectsStandaloneEqualsLine
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown =
+        @"\\[\n"
+         "\\widehat\\Psi-\\Psi_0\n"
+         "=\n"
+         "L_n\n"
+         "+B_{\\mathrm{app}}\n"
+         "+R_{\\mathrm{nuis}}\n"
+         "+R_{\\mathrm{sel}}\n"
+         "+R_{\\mathrm{dep}}\n"
+         "+R_{\\mathrm{alg}},\n"
+         "\\]";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:markdown],
+                  @"Display math should survive Markdown block parsing unchanged");
+    XCTAssertFalse([html containsString:@"<h1"],
+                   @"A standalone equals sign inside math is not a heading");
+}
+
+/**
+ * Protected display math must keep the legacy doubled source syntax working
+ * and must escape HTML-sensitive characters before reinsertion.
+ */
+- (void)testProtectedDisplayMathKeepsLegacySyntaxAndEscapesHTML
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown = @"\\\\[\na < b & c > d\n=\ne\\\\]";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:
+        @"\\[\na &lt; b &amp; c &gt; d\n=\ne\\]"],
+        @"Legacy display math should be normalized and safely reinserted");
+    XCTAssertFalse([html containsString:@"<h1"],
+                   @"Legacy display math should also bypass Setext parsing");
+}
+
+/**
+ * Existing MacDown documents use doubled source delimiters because that is
+ * the form historically required by Hoedown. Keep them working.
+ */
+- (void)testLegacyDoubledDelimitersRemainSupported
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown = @"Legacy: \\\\(\\mathcal E_n\\\\).";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:@"\\(\\mathcal E_n\\)"],
+                  @"Legacy doubled delimiters should remain compatible");
+}
+
+/**
+ * Math-looking text in inline code must remain literal while normal math on
+ * the same line is normalized.
+ */
+- (void)testStandardMathDelimitersInsideCodeSpanAreIgnored
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown =
+        @"Code `\\(\\mathcal E_n\\)` and math \\(\\mathcal E_n\\).";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:@"<code>\\(\\mathcal E_n\\)</code>"],
+                  @"Inline code should preserve literal MathJax delimiters");
+    XCTAssertTrue([html containsString:@"and math \\(\\mathcal E_n\\)"],
+                  @"Math outside the code span should still be normalized");
+}
+
+/**
+ * Fenced code contents must not be rewritten as math.
+ */
+- (void)testStandardMathDelimitersInsideFencedCodeAreIgnored
+{
+    int extFlags = HOEDOWN_EXT_MATH | HOEDOWN_EXT_FENCED_CODE;
+    int rendFlags = 0;
+
+    NSString *markdown =
+        @"```text\n\\[\\mathcal E_n\\]\n```\n\n\\[\\mathcal E_n\\]";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:
+        @"<code class=\"language-text\">\\[\\mathcal E_n\\]</code>"],
+        @"Fenced code should preserve literal MathJax delimiters");
+    NSUInteger delimiterOccurrences =
+        [html componentsSeparatedByString:@"\\[\\mathcal E_n\\]"].count - 1;
+    XCTAssertEqual(delimiterOccurrences, 2u,
+                   @"Display math after the fence should still be normalized");
+}
+
+/**
+ * Do not change the historical Markdown escape behavior for an unmatched
+ * opening delimiter.
+ */
+- (void)testUnmatchedStandardDelimiterKeepsMarkdownEscapeBehavior
+{
+    int extFlags = HOEDOWN_EXT_MATH;
+    int rendFlags = 0;
+
+    NSString *markdown = @"Literal \\( parenthesis";
+    NSString *html = [self renderMarkdown:markdown
+                           withExtensions:extFlags
+                            rendererFlags:rendFlags];
+
+    XCTAssertTrue([html containsString:@"Literal ( parenthesis"],
+                  @"An unmatched delimiter should remain a Markdown escape");
 }
 
 /**
@@ -196,7 +343,7 @@
  */
 - (void)testMathJaxSyntaxComprehensive
 {
-    int extFlags = 0;
+    int extFlags = HOEDOWN_EXT_MATH;
     int rendFlags = 0;
 
     [self verifyGoldenFile:@"mathjax-syntax"
